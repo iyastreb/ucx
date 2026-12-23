@@ -30,6 +30,8 @@ struct uct_cuda_ipc_cache_region {
     uct_cuda_ipc_rkey_t     key;          /**< Remote memory key */
     void                    *mapped_addr; /**< Local mapped address */
     uint64_t                refcount;     /**< Track in-flight ops before unmapping*/
+    uint8_t                 lru_recent;   /**< Hit under the shared lock since
+                                               the last eviction pass */
     CUdevice                cu_dev;       /**< CUDA device */
 };
 

@@ -14,6 +14,7 @@
 #include "cuda_ipc_vmm_multi.h"
 #include "cuda_ipc.inl"
 
+#include <ucs/arch/atomic.h>
 #include <ucs/datastruct/khash.h>
 #include <ucs/debug/log.h>
 #include <ucs/debug/memtrack_int.h>
@@ -338,6 +339,15 @@ static void uct_cuda_ipc_cache_evict_lru(uct_cuda_ipc_cache_t *cache)
         if ((cache->num_regions <= max_regions) &&
             (cache->total_size  <= max_size)) {
             break;
+        }
+
+        if (region->lru_recent) {
+            /* Hit under the shared lock, which does not reorder the list:
+             * move to the tail now and evict only on a later visit */
+            region->lru_recent = 0;
+            ucs_list_del(&region->lru_list);
+            ucs_list_add_tail(&cache->lru_list, &region->lru_list);
+            continue;
         }
 
         if (region->refcount > 0) {
@@ -826,6 +836,23 @@ uct_cuda_ipc_cache_destroy_region(uct_cuda_ipc_cache_t *cache, uintptr_t d_bptr,
     ucs_pgt_region_t *pgt_region;
     uct_cuda_ipc_cache_region_t *region;
 
+    if (cache_enabled && (mapped_addr != NULL)) {
+        /* The region stays cached: drop the reference under the shared lock,
+         * so that concurrent operations on one peer do not serialize */
+        pthread_rwlock_rdlock(&cache->lock);
+        pgt_region = UCS_PROFILE_CALL(ucs_pgtable_lookup, &cache->pgtable,
+                                      d_bptr);
+        ucs_assert(pgt_region != NULL);
+        if (ucs_likely(pgt_region != NULL)) {
+            region = ucs_derived_of(pgt_region, uct_cuda_ipc_cache_region_t);
+            ucs_assert(region->refcount >= 1);
+            ucs_atomic_sub64(&region->refcount, 1);
+        }
+
+        pthread_rwlock_unlock(&cache->lock);
+        return;
+    }
+
     /* use write lock because cache maybe modified */
     pthread_rwlock_wrlock(&cache->lock);
     pgt_region = UCS_PROFILE_CALL(ucs_pgtable_lookup, &cache->pgtable, d_bptr);
@@ -974,6 +1001,7 @@ uct_cuda_ipc_multi_view_get(uct_cuda_ipc_cache_t *cache,
     region->key         = *key;
     region->mapped_addr = (void*)mapped_addr;
     region->refcount    = 1;
+    region->lru_recent  = 0;
     region->cu_dev      = cu_dev;
 
     /* Retire views of other metadata buffers, and views contained in the new
@@ -1003,6 +1031,44 @@ uct_cuda_ipc_multi_view_get(uct_cuda_ipc_cache_t *cache,
 }
 #endif
 
+/* Cache hit of a single-handle key under the shared lock, so that concurrent
+ * operations on one peer do not serialize. The reference count is atomic and
+ * the LRU order is deferred to the eviction pass. */
+static UCS_F_ALWAYS_INLINE int
+uct_cuda_ipc_cache_region_hit(uct_cuda_ipc_cache_t *cache,
+                              const uct_cuda_ipc_rkey_t *key,
+                              void **mapped_addr)
+{
+    ucs_pgt_region_t *pgt_region;
+    uct_cuda_ipc_cache_region_t *region;
+    int hit = 0;
+
+#if HAVE_CUDA_FABRIC
+    if (key->ph.handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI) {
+        return 0;
+    }
+#endif
+
+    pthread_rwlock_rdlock(&cache->lock);
+    pgt_region = UCS_PROFILE_CALL(ucs_pgtable_lookup, &cache->pgtable,
+                                  key->d_bptr);
+    if (ucs_likely(pgt_region != NULL)) {
+        region = ucs_derived_of(pgt_region, uct_cuda_ipc_cache_region_t);
+        if (ucs_likely(key->ph.buffer_id == region->key.ph.buffer_id)) {
+            ucs_atomic_add64(&region->refcount, 1);
+            if (!region->lru_recent) {
+                region->lru_recent = 1;
+            }
+
+            *mapped_addr = region->mapped_addr;
+            hit          = 1;
+        }
+    }
+
+    pthread_rwlock_unlock(&cache->lock);
+    return hit;
+}
+
 static ucs_status_t
 uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
                               uct_cuda_ipc_extended_rkey_t *ext_key,
@@ -1016,6 +1082,11 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
     ucs_status_t status;
     int ret;
 
+    if (ucs_likely(uct_cuda_ipc_cache_region_hit(cache, key, mapped_addr))) {
+        return UCS_OK;
+    }
+
+    /* Miss, stale region or multi-chunk key: repeat under the exclusive lock */
     pthread_rwlock_wrlock(&cache->lock);
 #if HAVE_CUDA_FABRIC
     if (key->ph.handle_type == UCT_CUDA_IPC_KEY_HANDLE_TYPE_VMM_MULTI) {
@@ -1111,6 +1182,7 @@ uct_cuda_ipc_cache_put_region(uct_cuda_ipc_cache_t *cache,
     region->key         = *key;
     region->mapped_addr = *mapped_addr;
     region->refcount    = 1;
+    region->lru_recent  = 0;
     region->cu_dev      = cu_dev;
 
     status = UCS_PROFILE_CALL(ucs_pgtable_insert,
@@ -1181,6 +1253,19 @@ UCS_PROFILE_FUNC(ucs_status_t, uct_cuda_ipc_map_memhandle,
         }
     }
 
+    ucs_rw_spinlock_read_lock(&uct_cuda_ipc_remote_cache.lock);
+    cache = uct_cuda_ipc_remote_cache_get(hash_key);
+    if (ucs_likely(cache != NULL)) {
+        status = uct_cuda_ipc_cache_put_region(cache, ext_key, cu_dev,
+                                               mapped_addr, region_p,
+                                               log_level);
+        ucs_rw_spinlock_read_unlock(&uct_cuda_ipc_remote_cache.lock);
+        return status;
+    }
+
+    ucs_rw_spinlock_read_unlock(&uct_cuda_ipc_remote_cache.lock);
+
+    /* First operation on this peer: create its cache */
     ucs_rw_spinlock_write_lock(&uct_cuda_ipc_remote_cache.lock);
     status = uct_cuda_ipc_remote_cache_put(hash_key, &cache);
     if (status == UCS_OK) {
