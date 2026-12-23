@@ -9,7 +9,10 @@
 #include <uct/base/uct_iface.h>
 #include <uct/cuda/base/cuda_iface.h>
 #include <ucs/arch/cpu.h>
+#include <ucs/time/time.h>
 #include <cuda.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #include "cuda_ipc_md.h"
 #include "cuda_ipc_cache.h"
@@ -67,10 +70,27 @@ typedef struct {
 } uct_cuda_ipc_sgl_mapping_t;
 
 
+/* CUDA_IPC_SGL_TRACE=1 prints the time of the mapping loop, of the batch copy
+ * call and of the release loop of every SGL operation on stderr */
+static UCS_F_ALWAYS_INLINE int uct_cuda_ipc_sgl_trace_enabled(void)
+{
+    static int enabled = -1;
+
+    if (ucs_unlikely(enabled < 0)) {
+        enabled = (getenv("CUDA_IPC_SGL_TRACE") != NULL);
+    }
+
+    return enabled;
+}
+
+
 static UCS_F_ALWAYS_INLINE void
 uct_cuda_ipc_sgl_mapping_destroy(uct_cuda_ipc_sgl_mapping_t *mapping,
                                  CUdevice cuda_device, int enable_cache)
 {
+    const int trace        = uct_cuda_ipc_sgl_trace_enabled();
+    const size_t count     = mapping->count;
+    const ucs_time_t start = trace ? ucs_get_time() : 0;
     size_t i;
 
     for (i = 0; i < mapping->count; i++) {
@@ -79,6 +99,11 @@ uct_cuda_ipc_sgl_mapping_destroy(uct_cuda_ipc_sgl_mapping_t *mapping,
     }
 
     ucs_free(mapping);
+
+    if (trace) {
+        fprintf(stderr, "[ucx-sgl] release count=%zu us=%.1f\n", count,
+                ucs_time_to_usec(ucs_get_time() - start));
+    }
 }
 
 

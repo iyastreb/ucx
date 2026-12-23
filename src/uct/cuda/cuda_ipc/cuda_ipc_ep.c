@@ -308,6 +308,8 @@ uct_cuda_ipc_post_cuda_sgl_async_copy(uct_ep_h tl_ep, void * const *buffers,
     CUstream *stream;
     ucs_status_t status;
     int is_ctx_pushed;
+    const int trace = uct_cuda_ipc_sgl_trace_enabled();
+    ucs_time_t map_start = 0, batch_start = 0, batch_end = 0;
 
     /* TODO: add strided elements support */
     if (ucs_unlikely((counts != NULL) || (strides != NULL))) {
@@ -362,6 +364,10 @@ uct_cuda_ipc_post_cuda_sgl_async_copy(uct_ep_h tl_ep, void * const *buffers,
     attr.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
     attrs_idx           = 0;
 
+    if (trace) {
+        map_start = ucs_get_time();
+    }
+
     for (i = 0; i < count; i++) {
         /* cuMemcpyBatchAsync does not accept copies of zero length */
         if (ucs_unlikely(lengths[i] == 0)) {
@@ -401,9 +407,17 @@ uct_cuda_ipc_post_cuda_sgl_async_copy(uct_ep_h tl_ep, void * const *buffers,
         goto out_unmap;
     }
 
+    if (trace) {
+        batch_start = ucs_get_time();
+    }
+
     status = UCT_CUDADRV_FUNC_LOG_ERR(
             cuMemcpyBatchAsync(dsts, srcs, copy_lengths, mapping->count, &attr,
                                &attrs_idx, 1, *stream));
+    if (trace) {
+        batch_end = ucs_get_time();
+    }
+
     if (ucs_unlikely(status != UCS_OK)) {
         ucs_mpool_put(cuda_ipc_event);
         goto out_unmap;
@@ -422,6 +436,13 @@ uct_cuda_ipc_post_cuda_sgl_async_copy(uct_ep_h tl_ep, void * const *buffers,
 
     ucs_trace("cuMemcpyBatchAsync issued: count=%zu total_length=%zu",
               mapping->count, total_length);
+    if (trace) {
+        fprintf(stderr,
+                "[ucx-sgl] post count=%zu type=%u map_us=%.1f batch_us=%.1f\n",
+                mapping->count, (unsigned)key->super.super.ph.handle_type,
+                ucs_time_to_usec(batch_start - map_start),
+                ucs_time_to_usec(batch_end - batch_start));
+    }
 
     *total_length_p = total_length;
     status          = UCS_INPROGRESS;
